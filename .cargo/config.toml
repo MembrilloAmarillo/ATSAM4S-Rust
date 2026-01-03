@@ -1,0 +1,10 @@
+[build]
+target = "thumbv7em-none-eabihf"
+
+[target.thumbv7em-none-eabihf]
+rustflags = [
+  "-C", "link-arg=-Tmemory.x"
+]
+
+# Optional, used when running `cargo run`
+runner = "arm-none-eabi-gdb"
