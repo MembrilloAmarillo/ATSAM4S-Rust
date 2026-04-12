@@ -1,3 +1,4 @@
 [toolchain]
-channel = "nightly"
-targets = ["thumbv7em-none-eabihf"]
+channel = "nightly-2026-04-08"
+components = ["clippy", "rustfmt"]
+targets = ["thumbv7em-none-eabi"]

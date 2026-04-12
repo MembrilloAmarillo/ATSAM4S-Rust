@@ -1,209 +1,158 @@
 #![no_std]
 #![no_main]
 
-use core::panic::PanicInfo;
+use crate::gpio::{Ports, Volatile};
+use crate::serial::{SerialPort, Uart1};
+use crate::pmc::*;
 
-const SYSTEM_CLOCK_HZ : u32 = 12_000_000;
+pub mod gpio;
+pub mod serial;
+pub mod pmc;
 
-/* Linker script symbols */
 unsafe extern "C" {
-    static mut _sbss: u32;
-    static mut _ebss: u32;
     static mut _sdata: u32;
     static mut _edata: u32;
-    static _etext: u32;
-    static _estack: u32;
+    static mut _sidata: u32; // start of .data load image in Flash
+
+    static mut _sbss: u32;
+    static mut _ebss: u32;
 }
 
-/* Wrapper pointer type that is Sync so it can live in a static */
-#[repr(transparent)]
-pub struct SyncPtr(*const ());
-unsafe impl Sync for SyncPtr {}
-
-/* Default exception/interrupt handler */
-#[unsafe(no_mangle)]
-pub extern "C" fn DefaultHandler() {
-    loop {}
+#[repr(C)]
+struct Pmc {
+    scer: Volatile<u32>,
+    scdr: Volatile<u32>,
+    scsr: Volatile<u32>,
+    _res0: u32,
+    pcer0: Volatile<u32>, // 0x10 Peripheral Clock Enable 0
+    // rest not needed yet
 }
 
-/* HardFault handler */
-#[unsafe(no_mangle)]
-pub extern "C" fn HardFault() -> ! {
-    loop {}
+const PMC_BASE: u32 = 0x400E_0400;      // from product mapping
+#[allow(dead_code)]
+const PID_PIOA: u32 = 11;               // Peripheral ID for PIOA (SAM4S datasheet Table 11-1)
+const PID_PIOB: u32 = 12;               // Peripheral ID for PIOB
+const PID_PIOC: u32 = 13;               // Peripheral ID for PIOC
+#[allow(dead_code)]
+const PID_UART0: u32 = 8;               // Peripheral ID for UART0
+const PID_UART1: u32 = 9;               // Peripheral ID for UART1
+
+fn pmc() -> &'static mut Pmc {
+    unsafe { &mut *(PMC_BASE as *mut Pmc) }
 }
 
-/* Reset handler */
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Reset() -> ! {
-  // Copy initialized data
-  let mut dest = (&raw mut _sdata) as *mut u32;
-  let mut src  = (&raw const _etext) as *const u32;
-  let end_data = (&raw const _edata) as *const _ as usize;
+const LED0_PIN: u8 = 23;
 
-  while (dest as usize) < (end_data) {
-      core::ptr::write_volatile(dest, core::ptr::read_volatile(src));
-      dest = dest.add(1);
-      src  = src.add(1);
-  }
+// PMC Clock Generator Main Oscillator Register (offset 0x20 from PMC base).
+// MOSCRCF bits [6:4]: 0b000 = 4 MHz | 0b001 = 8 MHz | 0b010 = 12 MHz.
+// Reading this at startup avoids hardcoding an MCK assumption that varies by device.
+const PMC_CKGR_MOR_ADDR: u32 = PMC_BASE + 0x20;
 
-  // Zero BSS
-  let mut bss = (&raw mut _sbss) as *mut u32;
-  let end_bss = (&raw const _ebss) as *const _ as usize;
+// WDT_MR: bit 15 WDDIS disables the watchdog. Write-once per reset cycle.
+// Base: 0x400E_1450, MR at offset 0x04.
+const WDT_MR: u32 = 0x400E_1454;
+const WDT_MR_WDDIS: u32 = 1 << 15;
 
-  while (bss as usize) < (end_bss) {
-      core::ptr::write_volatile(bss, 0);
-      bss = bss.add(1);
-  }
+#[allow(clippy::similar_names)]
+extern "C" fn main() -> ! {
+    // Disable the watchdog first — it is enabled by default with ~16 s timeout.
+    // Without this it resets the MCU periodically, causing irregular TX gaps.
+    unsafe { core::ptr::write_volatile(WDT_MR as *mut u32, WDT_MR_WDDIS); }
 
-  main()
+    let pmc = pmc();
+    pmc.pcer0.write(1 << PID_PIOC);    // enable PIOC clock (PID 13)
+    pmc.pcer0.write(1 << PID_PIOB);    // enable PIOB clock (PID 12) — required before writing PIO mux regs
+    pmc.pcer0.write(1 << PID_UART1);   // enable UART1 clock (PID 9)
+
+    let ports = Ports::new();
+    let mut led = ports.c.pin::<LED0_PIN>().into_output();
+
+    
+    // give PB2(TX)/PB3(RX) to peripheral A (UART1)
+    let _uart1_tx = ports.b.pin::<2>().into_peripheral_a();
+    let _uart1_rx = ports.b.pin::<3>().into_peripheral_a();
+
+    // Detect the actual on-chip RC frequency from CKGR_MOR so CD is correct
+    // regardless of which RC trim (4/8/12 MHz) the device shipped with.
+    let mor = unsafe { core::ptr::read_volatile(PMC_CKGR_MOR_ADDR as *const u32) };
+    let moscrcf = (mor >> 4) & 0x7;
+    let mck_hz: u32 = match moscrcf {
+        0 => 4_000_000,
+        1 => 8_000_000,
+        _ => 12_000_000,
+    };
+
+    let mut uart = SerialPort::<Uart1>::new();
+    uart.init_8n1(mck_hz, 9_600);
+
+    loop {
+        uart.write_byte(b'A');
+
+        led.set_high();
+        delay(mck_hz, 2);
+        led.set_low();
+        delay(mck_hz, 2);
+    }
 }
 
-fn systick_delay_ms(ms: u32) {
-    const SYST_CSR: *mut u32 = 0xE000E010 as *mut u32;
-    const SYST_RVR: *mut u32 = 0xE000E014 as *mut u32;
-    const SYST_CVR: *mut u32 = 0xE000E018 as *mut u32;
+fn delay(mck_hz: u32, seconds: u32) {
+    // mck_hz --> cycles per second, so 1 cycle is 1/mck_hz seconds.
+    let cycle_s = 1.0 / (mck_hz as f32);
+    // So now. 1 cycle = cycle_s seconds, so 1 second = 1/cycle_s cycles.
+    // is this not the same as mck_hz? Yes, but this way we can easily compute the total cycles for any number of seconds.
+    let cycles_per_second = 1.0 / cycle_s;
+    // So for N seconds, we need N * cycles_per_second cycles.
+    let total_counts = (seconds as f32 * cycles_per_second) as u32;
+    
+    for _ in 0..total_counts {
+        unsafe { core::arch::asm!("nop") }
+    }
+}
 
-    unsafe {
-        // reload for ms
-        core::ptr::write_volatile(SYST_RVR, ms * (SYSTEM_CLOCK_HZ / 1000));
-        // clear current
-        core::ptr::write_volatile(SYST_CVR, 0);
-        // enable with processor clock
-        core::ptr::write_volatile(SYST_CSR, 1 << 0 | 1 << 2);
-
-        // wait until count flag
-        while (core::ptr::read_volatile(SYST_CSR) & 1 << 16) == 0 {}
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {
+        unsafe { core::arch::asm!("bkpt") }
     }
 }
 
 
-/// Safety: writing raw pointers to control registers
-fn clock_init() {
-    use core::ptr::{read_volatile, write_volatile};
-
-    // Base addresses for PMC registers
-    const PMC_BASE: u32 = 0x400E0400;
-    const CKGR_MOR: *mut u32 = (PMC_BASE + 0x20) as *mut u32;
-    const CKGR_PLLAR: *mut u32 = (PMC_BASE + 0x28) as *mut u32;
-    const PMC_MCKR: *mut u32 = (PMC_BASE + 0x30) as *mut u32;
-    const PMC_SR: *const u32 = (PMC_BASE + 0x68) as *const u32;
-
+extern "C" fn reset_handler() -> ! {
     unsafe {
-        // 1) Enable main oscillator (use internal or external as needed).
-        // Example: internal RC; this may be already enabled.
-        // Wait for MAINRDY in PMC_SR if using external crystal.
+        // Copy .data from Flash (_sidata) to SRAM (_sdata.._edata)
+        let mut src = &raw const _sidata;
+        // Destination start address of .data in SRAM
+        let mut dst = (&raw const _sdata).cast_mut();
 
-        // 2) Setup PLLA for desired frequency
-        // Format: CKGR_PLLAR = (1 << 29) | (DIVA << 0) | (MULA << 16)
-        // DIVA = input divider, MULA = multiplier
-        // For 12MHz external: DIVA = 1, MULA = (PLLout/12MHz - 1)
-        // Here example is conceptual:
-        write_volatile(
-            CKGR_PLLAR,
-            (1 << 29) |         // Must set bit 29 = 1 for PLLA
-            (1 << 0)  |         // DIVA = 1
-            (9 << 16),          // MULA = 9 -> multiplies by (9 + 1) = 10
-        );
-
-        // 3) Wait for PLL lock (LOCKA)
-        while (read_volatile(PMC_SR) & (1 << 1)) == 0 {}
-
-        // 4) Switch Master Clock to PLLA
-        let mut mck = read_volatile(PMC_MCKR);
-        mck &= !0x3;          // Clear CSS field
-        mck |= 0x2;           // CSS = PLLA Clock
-        write_volatile(PMC_MCKR, mck);
-
-        // Wait for MCKRDY
-        while (read_volatile(PMC_SR) & (1 << 3)) == 0 {}
-    }
-}
-
-#[allow(non_snake_case)]
-fn gpio_blink() -> ! {
-    use core::ptr::{read_volatile, write_volatile};
-
-    // Base address for PIOC registers
-    const PIOC_BASE: u32 = 0x400E1200;
-
-    // Offsets for PIOC registers
-    const PIO_PER: *mut u32  = (PIOC_BASE + 0x00) as *mut u32;
-    const PIO_OER: *mut u32  = (PIOC_BASE + 0x10) as *mut u32;
-    const PIO_SODR: *mut u32 = (PIOC_BASE + 0x30) as *mut u32;
-    const PIO_CODR: *mut u32 = (PIOC_BASE + 0x34) as *mut u32;
-
-    // PMC Peripheral Enable Register for PIOC
-    const PMC_PCER0: *mut u32 = 0x400E0410 as *mut u32;
-    // PIOC ID is 13 for SAM4S; you check datasheet if needed
-    const ID_PIOC: u32 = 13;
-
-    unsafe {
-        // Turn on PIOC clock
-        write_volatile(PMC_PCER0, 1 << ID_PIOC);
-
-        // Configure PC23 as general purpose I/O
-        write_volatile(PIO_PER, 1 << 23);
-
-        // Set PC23 as output
-        write_volatile(PIO_OER, 1 << 23);
-
-        loop {
-          // Turn LED on (active low)
-          write_volatile(PIO_CODR, 1 << 23);
-
-          // Simple busy-wait delay
-          systick_delay_ms(1000);
-
-          // Turn LED off
-          write_volatile(PIO_SODR, 1 << 23);
-
-          systick_delay_ms(1000);
+        // copy word by word until we reach the end of .data
+        while dst < (&raw const _edata).cast_mut() {
+            *dst = *src;
+            dst = dst.add(1);
+            src = src.add(1);
         }
+
+        // Zero .bss (_sbss.._ebss)
+        let mut bss = (&raw const _sbss).cast_mut();
+        while bss < (&raw const _ebss).cast_mut() {
+            // zero initialize .bss
+            *bss = 0;
+            bss = bss.add(1);
+        }
+
+        // Call your Rust main function
+        main();
     }
 }
 
-fn disable_watchdog() {
-    unsafe {
-        const WDT_MR: *mut u32 = 0x400E1454 as *mut u32;  // Watchdog Mode Register
-        // Set WDDIS (bit 15) to disable the watchdog
-        core::ptr::write_volatile(WDT_MR, 1 << 15);
-    }
+#[repr(C)]
+pub union VectorEntry {
+    value: u32,
+    func: unsafe extern "C" fn() -> !,
 }
 
-
-/* Your main */
-#[unsafe(no_mangle)]
-pub extern "C" fn main() -> ! {
-  clock_init();
-  disable_watchdog();
-  gpio_blink();
-  loop {}
-}
-
-/* Cortex‑M vector table */
 #[unsafe(link_section = ".vector_table")]
 #[unsafe(no_mangle)]
-pub static VECTOR_TABLE: [SyncPtr; 16] = [
-    SyncPtr(unsafe { (&raw const _estack) as *const _ as *const () }),
-    SyncPtr(Reset as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(HardFault as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
-    SyncPtr(DefaultHandler as *const ()),
+pub static VECTOR_TABLE: [VectorEntry; 2] = [
+    VectorEntry { value: 0x2002_8000 },           // initial MSP (top of SRAM) [web:10][web:41]
+    VectorEntry { func: reset_handler },          // reset handler
 ];
-
-/* Panic handler */
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {}
-}

@@ -3,6 +3,14 @@ name = "atsam4sd32ca"
 version = "0.1.0"
 edition = "2024"
 
+[lints.rust]
+warnings = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = "deny"
+nursery = "deny"
+
 [profile.dev]
 panic = "abort"
 lto = true

@@ -1,2 +1,2 @@
 [default.general]
-chip = "ATSAM4S4C"
+chip = "ATSAM4SD32C"
