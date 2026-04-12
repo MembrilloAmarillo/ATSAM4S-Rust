@@ -1,9 +1,9 @@
 #![no_std]
 #![no_main]
 
-use crate::gpio::{Ports, Volatile};
+use crate::gpio::Ports;
+use crate::pmc::{ClockPrescaler, Hertz, MasterClockSourceType, Pmc, PmcController};
 use crate::serial::{SerialPort, Uart1};
-use crate::pmc::*;
 
 pub mod gpio;
 pub mod serial;
@@ -18,16 +18,6 @@ unsafe extern "C" {
     static mut _ebss: u32;
 }
 
-#[repr(C)]
-struct Pmc {
-    scer: Volatile<u32>,
-    scdr: Volatile<u32>,
-    scsr: Volatile<u32>,
-    _res0: u32,
-    pcer0: Volatile<u32>, // 0x10 Peripheral Clock Enable 0
-    // rest not needed yet
-}
-
 const PMC_BASE: u32 = 0x400E_0400;      // from product mapping
 #[allow(dead_code)]
 const PID_PIOA: u32 = 11;               // Peripheral ID for PIOA (SAM4S datasheet Table 11-1)
@@ -36,10 +26,6 @@ const PID_PIOC: u32 = 13;               // Peripheral ID for PIOC
 #[allow(dead_code)]
 const PID_UART0: u32 = 8;               // Peripheral ID for UART0
 const PID_UART1: u32 = 9;               // Peripheral ID for UART1
-
-fn pmc() -> &'static mut Pmc {
-    unsafe { &mut *(PMC_BASE as *mut Pmc) }
-}
 
 const LED0_PIN: u8 = 23;
 
@@ -59,10 +45,11 @@ extern "C" fn main() -> ! {
     // Without this it resets the MCU periodically, causing irregular TX gaps.
     unsafe { core::ptr::write_volatile(WDT_MR as *mut u32, WDT_MR_WDDIS); }
 
-    let pmc = pmc();
-    pmc.pcer0.write(1 << PID_PIOC);    // enable PIOC clock (PID 13)
-    pmc.pcer0.write(1 << PID_PIOB);    // enable PIOB clock (PID 12) — required before writing PIO mux regs
-    pmc.pcer0.write(1 << PID_UART1);   // enable UART1 clock (PID 9)
+    let mut clock = PmcController::<Pmc>::new();
+    clock.clear_write_protection();
+    clock.peripheral_clock_enable(PID_PIOC); // enable PIOC clock (PID 13)
+    clock.peripheral_clock_enable(PID_PIOB); // enable PIOB clock (PID 12) — required before writing PIO mux regs
+    clock.peripheral_clock_enable(PID_UART1); // enable UART1 clock (PID 9)
 
     let ports = Ports::new();
     let mut led = ports.c.pin::<LED0_PIN>().into_output();
@@ -71,6 +58,11 @@ extern "C" fn main() -> ! {
     // give PB2(TX)/PB3(RX) to peripheral A (UART1)
     let _uart1_tx = ports.b.pin::<2>().into_peripheral_a();
     let _uart1_rx = ports.b.pin::<3>().into_peripheral_a();
+
+    clock.main_on_chip_rc_oscillator_enable();
+    clock.set_main_clock_freq(Hertz::mhz(12));
+    clock.set_master_clock_source(MasterClockSourceType::Main);
+    clock.set_clock_prescaler(ClockPrescaler::DefaultClock);
 
     // Detect the actual on-chip RC frequency from CKGR_MOR so CD is correct
     // regardless of which RC trim (4/8/12 MHz) the device shipped with.
@@ -89,20 +81,14 @@ extern "C" fn main() -> ! {
         uart.write_byte(b'A');
 
         led.set_high();
-        delay(mck_hz, 2);
+        delay(mck_hz, 1);
         led.set_low();
-        delay(mck_hz, 2);
+        delay(mck_hz, 1);
     }
 }
 
 fn delay(mck_hz: u32, seconds: u32) {
-    // mck_hz --> cycles per second, so 1 cycle is 1/mck_hz seconds.
-    let cycle_s = 1.0 / (mck_hz as f32);
-    // So now. 1 cycle = cycle_s seconds, so 1 second = 1/cycle_s cycles.
-    // is this not the same as mck_hz? Yes, but this way we can easily compute the total cycles for any number of seconds.
-    let cycles_per_second = 1.0 / cycle_s;
-    // So for N seconds, we need N * cycles_per_second cycles.
-    let total_counts = (seconds as f32 * cycles_per_second) as u32;
+    let total_counts = mck_hz.saturating_mul(seconds);
     
     for _ in 0..total_counts {
         unsafe { core::arch::asm!("nop") }
