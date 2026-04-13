@@ -4,10 +4,12 @@
 use crate::gpio::Ports;
 use crate::pmc::{ClockPrescaler, Hertz, MasterClockSourceType, Pmc, PmcController};
 use crate::serial::{SerialPort, Uart1};
+use crate::rtc::{RtcController};
 
 pub mod gpio;
 pub mod serial;
 pub mod pmc;
+pub mod rtc;
 
 unsafe extern "C" {
     static mut _sdata: u32;
@@ -63,6 +65,9 @@ extern "C" fn main() -> ! {
     clock.set_main_clock_freq(Hertz::mhz(12));
     clock.set_master_clock_source(MasterClockSourceType::Main);
     clock.set_clock_prescaler(ClockPrescaler::DefaultClock);
+
+    let mut rtc = RtcController::new();
+    rtc.init(&clock);
 
     // Detect the actual on-chip RC frequency from CKGR_MOR so CD is correct
     // regardless of which RC trim (4/8/12 MHz) the device shipped with.
